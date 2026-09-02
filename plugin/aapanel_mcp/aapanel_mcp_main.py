@@ -25,10 +25,12 @@ from mcpd import __version__                                    # noqa: E402
 from mcpd import config as cfg                                  # noqa: E402
 from mcpd import permissions                                    # noqa: E402
 from mcpd.audit import AuditLog                                 # noqa: E402
-from mcpd.panel_client import PanelClient                       # noqa: E402
+from mcpd.panel_client import PanelClient, panel_hosts          # noqa: E402
 from mcpd.tools import build_registry                           # noqa: E402
 
 SERVICE_NAME = 'aapanel-mcp'
+NAME_ERROR = ('The server name may only contain letters, digits, "-" and "_", '
+              'up to 64 characters.')
 SYSTEMD_UNIT = '/etc/systemd/system/%s.service' % SERVICE_NAME
 INIT_SCRIPT = '/etc/init.d/aapanel_mcp'
 
@@ -148,6 +150,7 @@ class aapanel_mcp_main:
 
     def get_status(self, get=None):
         config = cfg.load()
+        hosts = panel_hosts()
         panel_state = self.panel.status()
         service = self.service_status()
         tiers = config['permissions']['tiers']
@@ -159,7 +162,11 @@ class aapanel_mcp_main:
             'service': service,
             'panel_api': panel_state,
             'bind': config['bind'],
-            'endpoint': cfg.endpoint_url(config, self._public_host()),
+            'endpoint': cfg.endpoint_url(config, hosts['host']),
+            'public_host': hosts['host'],
+            'panel_domain': hosts['domain'],
+            'public_ip': hosts['ip'],
+            'client_name': cfg.client_name(config, hosts['domain']),
             'tiers': tiers,
             'tool_counts': {
                 'total': len(self.registry),
@@ -168,14 +175,21 @@ class aapanel_mcp_main:
             },
             'stdio_command': os.path.join(PLUGIN_PATH, 'bin', 'aapanel-mcp-stdio'),
             'audit_enabled': config['audit']['enabled'],
-            'warnings': self._warnings(config),
+            'warnings': self._warnings(config, hosts),
         }
 
     @staticmethod
-    def _warnings(config):
+    def _warnings(config, hosts):
         """Configurations that run without error but cannot do what was asked of them."""
         found = []
         bind = config['bind']
+        if (bind['mode'] == 'bound' and bind['tls']['mode'] == 'self_signed' and hosts['domain']
+                and os.path.exists(os.path.join(cfg.panel_home(), 'ssl', 'certificate.pem'))):
+            found.append('The panel answers to %s and already has a certificate under '
+                         'Settings -> SSL. If that certificate was issued for the domain, '
+                         'choose "The panel\'s own certificate" on the Access tab: clients '
+                         'can then verify the endpoint without being told to trust a '
+                         'self-signed one.' % hosts['domain'])
         if bind['mode'] == 'bound' and _is_loopback(bind['host']):
             found.append('This is set to listen on a network port, but the listen address '
                          'is %s — only this machine can reach that. Remote clients will get '
@@ -194,18 +208,6 @@ class aapanel_mcp_main:
             if permissions.tool_enabled(config, tool):
                 bucket['enabled'] += 1
         return counts
-
-    @staticmethod
-    def _public_host():
-        for path in ('/www/server/panel/data/iplist.txt',):
-            try:
-                with open(path, encoding='utf-8') as fp:
-                    value = fp.read().strip()
-                    if value:
-                        return value.split('\n')[0]
-            except OSError:
-                continue
-        return ''
 
     # ------------------------------------------------------------ panel API
 
@@ -265,7 +267,7 @@ class aapanel_mcp_main:
 
     def get_config(self, get=None):
         config = cfg.load()
-        config['_endpoint'] = cfg.endpoint_url(config, self._public_host())
+        config['_endpoint'] = cfg.endpoint_url(config, panel_hosts()['host'])
         return config
 
     def save_config(self, get=None):
@@ -310,6 +312,22 @@ class aapanel_mcp_main:
             self.restart()
         return _ok('A new access token was generated. Update your MCP client.',
                    token=config['auth']['token'])
+
+    def set_client_name(self, get=None):
+        """The name a client registers this server under; empty goes back to the default.
+
+        Only the connect snippets read this. The daemon never does, so unlike
+        save_config there is nothing to restart.
+        """
+        name = str(_arg(get, 'name', '') or '').strip()
+        if name and not cfg.valid_client_name(name):
+            return _fail(NAME_ERROR)
+        config = cfg.load()
+        config['client']['name'] = name
+        cfg.save(config)
+        effective = cfg.client_name(config, panel_hosts()['domain'])
+        return _ok('Clients should add this server as "%s".' % effective,
+                   name=effective, is_default=not name)
 
     # ------------------------------------------------------------ permissions
 
@@ -389,20 +407,37 @@ class aapanel_mcp_main:
 
     def get_client_config(self, get=None):
         config = cfg.load()
-        url = cfg.endpoint_url(config, self._public_host())
+        hosts = panel_hosts()
+        url = cfg.endpoint_url(config, hosts['host'])
         token = config['auth']['token']
+        name = cfg.client_name(config, hosts['domain'])
+        # The MCP URL wants the domain, because that is what a certificate can match.
+        # SSH wants an address it can dial even when DNS for the domain points at a
+        # CDN in front of the panel.
+        ssh_host = hosts['ip'] or hosts['domain'] or '<server>'
         stdio = os.path.join(PLUGIN_PATH, 'bin', 'aapanel-mcp-stdio')
+        tls_mode = config['bind']['tls']['mode']
+        trust_cert = ''
+        if tls_mode == 'self_signed':
+            # The SAN makes the names match; nothing makes a self-signed issuer trusted.
+            # Node, and so Claude Code, has to be handed the certificate itself.
+            trust_cert = ('scp root@%s:%s ~/.aapanel-%s.pem && '
+                          'export NODE_EXTRA_CA_CERTS=~/.aapanel-%s.pem'
+                          % (ssh_host, cfg.self_signed_paths()[0], name, name))
         return {
             'status': True,
             'url': url,
             'token': token,
-            'claude_code': 'claude mcp add --transport http aapanel %s '
-                           '--header "Authorization: Bearer %s"' % (url, token),
-            'claude_code_stdio': 'claude mcp add aapanel -- ssh root@%s %s'
-                                 % (self._public_host() or '<server>', stdio),
+            'name': name,
+            'default_name': cfg.default_client_name(hosts['domain']),
+            'is_default': not config['client']['name'],
+            'tls_mode': tls_mode,
+            'claude_code': 'claude mcp add --transport http %s %s '
+                           '--header "Authorization: Bearer %s"' % (name, url, token),
+            'claude_code_stdio': 'claude mcp add %s -- ssh root@%s %s' % (name, ssh_host, stdio),
             'json': json.dumps({
                 'mcpServers': {
-                    'aapanel': {
+                    name: {
                         'type': 'http',
                         'url': url,
                         'headers': {'Authorization': 'Bearer %s' % token},
@@ -410,8 +445,8 @@ class aapanel_mcp_main:
                 }
             }, indent=2),
             'ssh_tunnel': 'ssh -N -L %s:127.0.0.1:%s root@%s'
-                          % (config['bind']['port'], config['bind']['port'],
-                             self._public_host() or '<server>'),
+                          % (config['bind']['port'], config['bind']['port'], ssh_host),
+            'trust_cert': trust_cert,
         }
 
     # ------------------------------------------------------------- exposure
@@ -510,6 +545,9 @@ def _validate(changes):
                 return 'The custom TLS %s file was not found: %s' % (field, value or '(empty)')
     if 'path' in bind and not str(bind['path']).startswith('/'):
         return 'The endpoint path must start with a slash.'
+    client = changes.get('client') or {}
+    if client.get('name') and not cfg.valid_client_name(client['name']):
+        return NAME_ERROR
     return ''
 
 

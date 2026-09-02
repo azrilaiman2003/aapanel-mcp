@@ -13,6 +13,15 @@ Three costs here, none of them visible in the tool descriptions:
 - **`run_shell` returns no exit status.** A failed `composer install` comes back `finished: true` with the error text in `output` — the same shape as success.
 - **`database_backup` returns when the backup starts.** "Backup of shop started." is not "the backup exists."
 
+## Which server
+
+Every tool arrives prefixed with the MCP server's name: `mcp__aapanel__run_shell` when
+the server was added as `aapanel`, `mcp__aapanel-panel-example-com__run_shell` for a
+panel named after its domain. When more than one aaPanel server is connected, confirm
+with the user which panel hosts this site before the first write call, then use only
+that server's tools until the release is finished. Never split one release across two
+panels.
+
 ## Two rules for every shell call
 
 **Batch with `&&`.** Chain into as few calls as the checkpoints allow. A normal Laravel release is four: inspect, build, migrate, finish. Splitting them for tidiness costs the user a confirmation each time and buys nothing.

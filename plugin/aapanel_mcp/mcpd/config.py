@@ -8,6 +8,7 @@ developer box with no aaPanel installed — that is what the test suite does.
 import copy
 import json
 import os
+import re
 import secrets
 import tempfile
 
@@ -48,6 +49,12 @@ DEFAULT_CONFIG = {
         # request that carries an Origin header", which is the safe default for a
         # non-browser API: it blocks DNS-rebinding without blocking real MCP clients.
         'origin_allowlist': [],
+    },
+    'client': {
+        # What an MCP client registers this server as; Claude Code turns it into the
+        # tool prefix (mcp__<name>__site_list). Empty derives it from the panel domain
+        # so that two panels get two prefixes without anyone choosing names.
+        'name': '',
     },
     'permissions': {
         'tiers': {
@@ -213,9 +220,46 @@ def endpoint_url(config, public_host=None):
     if bind['mode'] == 'proxy' and bind.get('proxy_domain'):
         return 'https://%s%s' % (bind['proxy_domain'], bind['path'])
     scheme = 'https' if bind['tls']['mode'] != 'off' else 'http'
+    if bind['mode'] == 'localhost':
+        # Reached through an SSH tunnel, whose near end is this address on the client.
+        # The public host cannot reach the port at all in this mode.
+        return '%s://127.0.0.1:%s%s' % (scheme, bind['port'], bind['path'])
     host = public_host or bind['host']
     if host in ('0.0.0.0', '::'):
         host = public_host or '<server-ip>'
     if ':' in host and not host.startswith('['):
         host = '[%s]' % host
     return '%s://%s:%s%s' % (scheme, host, bind['port'], bind['path'])
+
+
+# What an MCP client may register a server as. Claude Code turns the name into a tool
+# prefix (mcp__<name>__site_list), so it has to be identifier-safe.
+CLIENT_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def valid_client_name(name):
+    return bool(CLIENT_NAME_RE.match(str(name or '')))
+
+
+def default_client_name(domain):
+    """`aapanel` on its own, or `aapanel-<domain>` with the dots turned into dashes.
+
+    Derived rather than fixed so that two panels connected to the same client get two
+    different tool prefixes without the admin having to think of names.
+    """
+    slug = re.sub(r'[^A-Za-z0-9_-]+', '-', str(domain or '').lower()).strip('-')
+    if not slug:
+        return 'aapanel'
+    return ('aapanel-' + slug)[:64].rstrip('-')
+
+
+def client_name(config, domain=''):
+    """The stored name when there is a usable one, otherwise the derived default."""
+    stored = (config.get('client') or {}).get('name', '')
+    return stored if valid_client_name(stored) else default_client_name(domain)
+
+
+def self_signed_paths():
+    """Certificate, key, and the sidecar recording which names the pair was issued for."""
+    base = os.path.join(data_dir(), 'self_signed')
+    return base + '.pem', base + '.key', base + '.hosts'

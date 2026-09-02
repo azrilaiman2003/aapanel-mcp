@@ -143,6 +143,23 @@ class FakePanel:
             self._write(os.path.join(directory, '%s_main.py' % name), main_source)
         return directory
 
+    # ------------------------------------------------------- panel identity
+
+    def bind_domain(self, domain):
+        """What the admin typed under Settings -> Panel domain."""
+        self._write(os.path.join(self.panel_home, 'data', 'domain.conf'), domain + '\n')
+
+    def set_public_ip(self, ip):
+        """The public address the panel caches in data/iplist.txt."""
+        self._write(os.path.join(self.panel_home, 'data', 'iplist.txt'), ip + '\n')
+
+    def install_panel_cert(self):
+        """A panel certificate pair; only its presence is ever checked."""
+        directory = os.path.join(self.panel_home, 'ssl')
+        os.makedirs(directory, exist_ok=True)
+        self._write(os.path.join(directory, 'certificate.pem'), 'not a real certificate\n')
+        self._write(os.path.join(directory, 'privateKey.pem'), 'not a real key\n')
+
     def stop(self):
         self._server.shutdown()
         self._server.server_close()

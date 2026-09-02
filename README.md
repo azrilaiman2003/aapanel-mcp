@@ -12,7 +12,7 @@ and ships closed: loopback only, read-only tools, everything else off until you 
 ## Install
 
 ```bash
-./build.sh                      # writes dist/aapanel_mcp-1.0.0.zip
+./build.sh                      # writes dist/aapanel_mcp-1.1.0.zip
 ```
 
 In aaPanel: **App Store → Third-party → Import**, pick the zip, then open **AI MCP Server**.
@@ -25,9 +25,14 @@ On the Overview tab:
 3. Copy one of the connection snippets.
 
 ```bash
-claude mcp add --transport http aapanel https://your-server:7801/mcp \
+claude mcp add --transport http <name> https://panel.example.com:7801/mcp \
   --header "Authorization: Bearer <token>"
 ```
+
+`<name>` is the **Server name** on the same card. It defaults to `aapanel-<panel-domain>`
+(or plain `aapanel` when the panel has no domain) and becomes the tool prefix in Claude
+Code — `mcp__<name>__site_list` — so two panels connected to one client need two names.
+The URL uses the panel domain when one is bound under Settings, otherwise the public IP.
 
 Then widen the permissions on the **Permissions** tab — a fresh install can only read.
 
@@ -101,6 +106,15 @@ In every mode: bearer token, optional IP allowlist, `Origin` rejection (MCP clie
 no `Origin`, so the default of "reject anything that does" blocks DNS rebinding without
 blocking real clients), a per-address rate limit and a body size cap.
 
+On certificates for the network-port mode: the self-signed one is issued for the panel
+domain, the public IP and loopback (all in its `subjectAltName`, which is what Node checks)
+and reissued when those change. It is still self-signed, so Claude Code needs to be handed
+it — the Connect card shows a `NODE_EXTRA_CA_CERTS` snippet for that. When the panel has a
+domain and its own certificate, "The panel's own certificate" is the option clients verify
+with no extra steps. A domain fronted by a CDN will not reach port 7801; use the proxied
+mode there. Installs from before the SAN change get a fresh self-signed certificate on the
+next start, so any client that pinned the old file must copy it again.
+
 There is also a stdio entry point, which needs no open port at all:
 
 ```bash
@@ -129,6 +143,20 @@ export AAPANEL_MCP_TOKEN=<the token from the Access tab>
 
 Prefer no open port? Skip the plugin's server entry and add the stdio one by hand, as
 under Exposure above; the skills work against either.
+
+### Several panels
+
+The plugin's built-in entry is always named `aapanel` — Claude Code expands `${VAR}` in
+values, not in server names — so it can only ever point at one panel. Treat it as the
+first one. For each further panel, copy the `claude mcp add` line from that panel's
+Connect card: every panel derives a different name from its domain
+(`aapanel-panel-example-com`, `aapanel-staging-example-net`), or you type a shorter one
+into the Server name field. Add `-s user` to the command to make the entry available in
+every project.
+
+Tools then arrive as `mcp__<name>__site_list`, one set per panel, and the skills ask
+which panel a job targets before the first write. If you would rather not use the built-in
+entry at all, leave it disabled under `/mcp` and add every panel by hand.
 
 | Skill | Covers |
 |---|---|
@@ -187,7 +215,7 @@ agent mid-task, and a daemon crash cannot take the panel down.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -t tests   # 118 tests, no aaPanel needed
+python3 -m unittest discover -s tests -t tests   # 199 tests, no aaPanel needed
 python3 tests/live_check.py                      # runs the real daemon against a fake panel
 ./build.sh                                       # dist/aapanel_mcp-<version>.zip
 python3 scripts/make_icon.py                     # redraw icon.png

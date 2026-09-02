@@ -81,6 +81,22 @@ def panel_version():
     return match.group(1) if match else ''
 
 
+def panel_hosts():
+    """How the outside world reaches this panel: {'domain', 'ip', 'host'}.
+
+    `domain` is what the admin bound under Settings -> Panel domain (data/domain.conf);
+    `ip` is the public address the panel cached in data/iplist.txt. `host` is the one
+    to put in a URL: the domain when there is one, because that is the name a
+    certificate can match, otherwise the IP.
+    """
+    domain = _read(os.path.join(cfg.panel_home(), 'data', 'domain.conf')).split('\n')[0]
+    domain = re.sub(r'^[a-z]+://', '', domain.strip().lower()).split('/')[0].split(':')[0]
+    if not re.match(r'^[a-z0-9.-]+\.[a-z0-9-]+$', domain):
+        domain = ''
+    ip = _read(os.path.join(cfg.panel_home(), 'data', 'iplist.txt')).split('\n')[0].strip()
+    return {'domain': domain, 'ip': ip, 'host': domain or ip}
+
+
 def _encode_value(value):
     if value is None:
         return None

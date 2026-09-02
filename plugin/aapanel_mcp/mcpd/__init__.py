@@ -6,7 +6,7 @@ environment on machines that are often firewalled off from PyPI, and installing
 packages into the panel's pyenv is a good way to break the panel.
 """
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 # The MCP protocol revisions this server speaks, newest first. 2026-07-28 is the
 # stateless "modern" era (per-request _meta, mandatory server/discover); the rest

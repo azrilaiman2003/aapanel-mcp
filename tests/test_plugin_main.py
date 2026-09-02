@@ -234,6 +234,125 @@ class ControlSurfaceTest(unittest.TestCase):
         self.assertIn(snippets['url'], snippets['claude_code'])
         self.assertIn('aapanel-mcp-stdio', snippets['claude_code_stdio'])
         self.assertEqual(json.loads(snippets['json'])['mcpServers']['aapanel']['type'], 'http')
+        self.assertEqual(snippets['name'], 'aapanel')
+
+    # ------------------------------------------------------- panel identity
+    # The connect snippets are only as good as the host in them. A panel that answers
+    # to a domain should hand out that domain; the IP is what the cert cannot match.
+
+    def _bind_network(self, tls='off'):
+        result = self.plugin.save_config(Args(data=json.dumps({
+            'bind': {'mode': 'bound', 'host': '0.0.0.0',
+                     'tls': {'mode': tls, 'cert': '', 'key': ''}}})))
+        self.assertTrue(result['status'], result.get('msg'))
+
+    def test_the_endpoint_uses_the_panel_domain_when_one_is_bound(self):
+        self.panel.bind_domain('panel.example.com')
+        self.panel.set_public_ip('203.0.113.5')
+        self._bind_network()
+        status = self.plugin.get_status()
+        port = cfg.load()['bind']['port']
+        self.assertEqual(status['endpoint'], 'http://panel.example.com:%s/mcp' % port)
+        self.assertEqual(status['public_host'], 'panel.example.com')
+        self.assertEqual(status['panel_domain'], 'panel.example.com')
+        self.assertEqual(status['public_ip'], '203.0.113.5')
+
+    def test_the_endpoint_falls_back_to_the_public_ip(self):
+        self.panel.set_public_ip('203.0.113.5')
+        self._bind_network()
+        self.assertTrue(self.plugin.get_status()['endpoint'].startswith('http://203.0.113.5:'))
+
+    def test_no_panel_host_files_leave_the_placeholder(self):
+        self._bind_network()
+        self.assertIn('<server-ip>', self.plugin.get_status()['endpoint'])
+
+    def test_the_localhost_mode_endpoint_is_the_tunnel_end(self):
+        # In localhost mode the client dials the near end of an SSH tunnel, not the
+        # public host, which cannot reach the port at all.
+        self.panel.set_public_ip('203.0.113.5')
+        self.assertTrue(self.plugin.get_status()['endpoint'].startswith('http://127.0.0.1:'))
+
+    # ---------------------------------------------------------- server name
+    # Claude Code prefixes every tool with the server's name, so two panels need two
+    # names or the second one is unreachable.
+
+    def test_the_server_name_defaults_to_a_slug_of_the_panel_domain(self):
+        self.panel.bind_domain('panel.example.com')
+        snippets = self.plugin.get_client_config()
+        self.assertEqual(snippets['name'], 'aapanel-panel-example-com')
+        self.assertTrue(snippets['is_default'])
+        self.assertIn('aapanel-panel-example-com', json.loads(snippets['json'])['mcpServers'])
+        self.assertEqual(self.plugin.get_status()['client_name'], 'aapanel-panel-example-com')
+
+    def test_the_server_name_defaults_to_aapanel_without_a_domain(self):
+        snippets = self.plugin.get_client_config()
+        self.assertEqual(snippets['name'], 'aapanel')
+        self.assertEqual(snippets['default_name'], 'aapanel')
+
+    def test_a_saved_server_name_flows_into_every_snippet(self):
+        result = self.plugin.set_client_name(Args(name='prod-panel'))
+        self.assertTrue(result['status'], result.get('msg'))
+        self.assertEqual(result['name'], 'prod-panel')
+        snippets = self.plugin.get_client_config()
+        self.assertFalse(snippets['is_default'])
+        self.assertIn('claude mcp add --transport http prod-panel ', snippets['claude_code'])
+        self.assertIn('claude mcp add prod-panel -- ssh', snippets['claude_code_stdio'])
+        self.assertIn('prod-panel', json.loads(snippets['json'])['mcpServers'])
+        self.assertNotIn('aapanel ', snippets['claude_code'])
+
+    def test_a_bad_server_name_is_refused(self):
+        for name in ('my panel', 'a/b', 'x' * 65, 'pänel'):
+            result = self.plugin.set_client_name(Args(name=name))
+            self.assertFalse(result['status'], name)
+            self.assertIn('letters, digits', result['msg'])
+        self.assertEqual(cfg.load()['client']['name'], '')
+
+    def test_a_server_name_posted_through_save_config_is_validated_too(self):
+        result = self.plugin.save_config(Args(data=json.dumps({'client': {'name': 'my panel'}})))
+        self.assertFalse(result['status'])
+        self.assertEqual(cfg.load()['client']['name'], '')
+
+    def test_an_empty_server_name_restores_the_default(self):
+        self.panel.bind_domain('panel.example.com')
+        self.plugin.set_client_name(Args(name='prod'))
+        result = self.plugin.set_client_name(Args(name='  '))
+        self.assertTrue(result['status'])
+        self.assertEqual(result['name'], 'aapanel-panel-example-com')
+        self.assertTrue(result['is_default'])
+        self.assertEqual(cfg.load()['client']['name'], '')
+
+    def test_ssh_snippets_use_the_public_ip_not_the_domain(self):
+        self.panel.bind_domain('panel.example.com')
+        self.panel.set_public_ip('203.0.113.5')
+        self._bind_network()
+        snippets = self.plugin.get_client_config()
+        self.assertIn('root@203.0.113.5', snippets['claude_code_stdio'])
+        self.assertIn('root@203.0.113.5', snippets['ssh_tunnel'])
+        self.assertIn('://panel.example.com:', snippets['url'])
+
+    def test_the_trust_cert_snippet_appears_only_for_self_signed(self):
+        self.panel.set_public_ip('203.0.113.5')
+        self.assertEqual(self.plugin.get_client_config()['trust_cert'], '')
+        self._bind_network(tls='self_signed')
+        snippet = self.plugin.get_client_config()['trust_cert']
+        self.assertIn('NODE_EXTRA_CA_CERTS', snippet)
+        self.assertIn('root@203.0.113.5:', snippet)
+        self.assertIn('self_signed.pem', snippet)
+
+    # -------------------------------------------------------------- warnings
+
+    def test_self_signed_on_a_domain_with_a_panel_certificate_suggests_it(self):
+        self.panel.bind_domain('panel.example.com')
+        self.panel.install_panel_cert()
+        self._bind_network(tls='self_signed')
+        warnings = self.plugin.get_status()['warnings']
+        self.assertTrue(any("panel's own certificate" in text for text in warnings), warnings)
+
+    def test_self_signed_without_a_panel_certificate_stays_quiet(self):
+        self.panel.bind_domain('panel.example.com')
+        self._bind_network(tls='self_signed')
+        warnings = self.plugin.get_status()['warnings']
+        self.assertFalse(any("panel's own certificate" in text for text in warnings), warnings)
 
     def test_audit_reads_back_through_the_control_surface(self):
         from mcpd.audit import AuditLog

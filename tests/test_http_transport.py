@@ -2,16 +2,23 @@
 """The Streamable HTTP transport, exercised over a real socket."""
 
 import json
+import os
+import shutil
+import subprocess
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 from support import FakePanel, basic_routes, build_test_server
 
 from mcpd import PROTOCOL_MODERN
 from mcpd import config as cfg
-from mcpd.http_transport import HttpApp, decode_header_value
+from mcpd import http_transport
+from mcpd.http_transport import (HttpApp, build_ssl_context, decode_header_value,
+                                 ensure_self_signed, san_entries)
 
 
 class HttpTransportTest(unittest.TestCase):
@@ -287,6 +294,134 @@ class HttpTransportTest(unittest.TestCase):
         request.add_header('Authorization', 'Bearer test-token')
         with urllib.request.urlopen(request, timeout=5) as response:
             self.assertEqual(response.getcode(), 200)
+
+
+# ------------------------------------------------------------------ certificates
+# A self-signed certificate is only useful if its names match what the client dials.
+# Node (and so Claude Code) ignores the CN entirely and checks the SAN, so a cert
+# without one is rejected for every hostname and every IP.
+
+def _openssl(*args):
+    return subprocess.run(['openssl'] + list(args), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, check=True).stdout.decode('utf-8', 'replace')
+
+
+class SanEntriesTest(unittest.TestCase):
+    def test_localhost_is_always_present(self):
+        self.assertEqual(san_entries([]), ['DNS:localhost', 'IP:127.0.0.1'])
+
+    def test_hosts_are_classified_and_deduped(self):
+        hosts = ['localhost', '::1', 'panel.example.com', '', 'panel.example.com',
+                 '[2001:db8::1]', '203.0.113.5']
+        self.assertEqual(san_entries(hosts),
+                         ['DNS:localhost', 'IP:127.0.0.1', 'IP:::1', 'DNS:panel.example.com',
+                          'IP:2001:db8::1', 'IP:203.0.113.5'])
+
+
+@unittest.skipUnless(shutil.which('openssl'), 'openssl is not installed')
+class SelfSignedCertificateTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='aapanel-mcp-cert-')
+        self.cert = os.path.join(self.dir, 'self_signed.pem')
+        self.key = os.path.join(self.dir, 'self_signed.key')
+        self.sidecar = os.path.join(self.dir, 'self_signed.hosts')
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def text(self):
+        return _openssl('x509', '-in', self.cert, '-noout', '-text')
+
+    def fingerprint(self):
+        return _openssl('x509', '-in', self.cert, '-noout', '-fingerprint')
+
+    def test_the_certificate_carries_every_host_in_its_san(self):
+        self.assertTrue(ensure_self_signed(self.cert, self.key,
+                                           ['panel.example.com', '203.0.113.5']))
+        text = self.text()
+        for entry in ('DNS:panel.example.com', 'IP Address:203.0.113.5',
+                      'DNS:localhost', 'IP Address:127.0.0.1'):
+            self.assertIn(entry, text)
+        self.assertIn('CN=panel.example.com', text.replace(' ', ''))
+        with open(self.sidecar, encoding='utf-8') as fp:
+            self.assertEqual(fp.read().strip(),
+                             'DNS:localhost,IP:127.0.0.1,DNS:panel.example.com,IP:203.0.113.5')
+        self.assertEqual(os.stat(self.key).st_mode & 0o777, 0o600)
+
+    def test_the_certificate_is_kept_when_the_hosts_are_unchanged(self):
+        ensure_self_signed(self.cert, self.key, ['panel.example.com'])
+        before = self.fingerprint()
+        ensure_self_signed(self.cert, self.key, ['panel.example.com'])
+        self.assertEqual(self.fingerprint(), before)
+
+    def test_the_certificate_is_reissued_when_the_hosts_change(self):
+        ensure_self_signed(self.cert, self.key, ['panel.example.com'])
+        before = self.fingerprint()
+        ensure_self_signed(self.cert, self.key, ['panel.example.com', '203.0.113.5'])
+        self.assertNotEqual(self.fingerprint(), before)
+        self.assertIn('IP Address:203.0.113.5', self.text())
+
+    def test_a_certificate_without_a_sidecar_is_reissued(self):
+        # What an install from before the SAN change looks like on disk.
+        ensure_self_signed(self.cert, self.key, ['panel.example.com'])
+        before = self.fingerprint()
+        os.remove(self.sidecar)
+        ensure_self_signed(self.cert, self.key, ['panel.example.com'])
+        self.assertNotEqual(self.fingerprint(), before)
+        self.assertTrue(os.path.exists(self.sidecar))
+
+    def test_the_config_file_fallback_also_produces_a_san(self):
+        # OpenSSL before 1.1.1 (CentOS 7) has no -addext; the SAN must still get in.
+        real_run = subprocess.run
+
+        def old_openssl(command, *args, **kwargs):
+            if '-addext' in command:
+                raise subprocess.CalledProcessError(1, command)
+            return real_run(command, *args, **kwargs)
+
+        with mock.patch.object(http_transport.subprocess, 'run', side_effect=old_openssl):
+            self.assertTrue(ensure_self_signed(self.cert, self.key, ['panel.example.com']))
+        self.assertIn('DNS:panel.example.com', self.text())
+        self.assertTrue(os.path.exists(os.path.join(self.dir, 'self_signed.cnf')))
+
+    def test_a_reissue_is_logged(self):
+        lines = []
+        ensure_self_signed(self.cert, self.key, ['panel.example.com'],
+                           log=lambda kind, message: lines.append((kind, message)))
+        self.assertEqual(lines[0][0], 'tls')
+        self.assertIn('panel.example.com', lines[0][1])
+
+
+@unittest.skipUnless(shutil.which('openssl'), 'openssl is not installed')
+class SelfSignedContextTest(unittest.TestCase):
+    def setUp(self):
+        self.panel = FakePanel()
+
+    def tearDown(self):
+        self.panel.stop()
+
+    def _self_signed_config(self, host):
+        config = cfg.load()
+        config['bind'].update({'mode': 'bound', 'host': host})
+        config['bind']['tls'] = {'mode': 'self_signed', 'cert': '', 'key': ''}
+        return config
+
+    def _san(self):
+        with open(cfg.self_signed_paths()[2], encoding='utf-8') as fp:
+            return fp.read()
+
+    def test_build_ssl_context_feeds_the_panel_hosts_in(self):
+        self.panel.bind_domain('panel.example.com')
+        self.panel.set_public_ip('203.0.113.5')
+        self.assertIsNotNone(build_ssl_context(self._self_signed_config('0.0.0.0')))
+        san = self._san()
+        self.assertIn('DNS:panel.example.com', san)
+        self.assertIn('IP:203.0.113.5', san)
+        self.assertNotIn('0.0.0.0', san)
+
+    def test_a_specific_bind_address_joins_the_san(self):
+        self.assertIsNotNone(build_ssl_context(self._self_signed_config('10.0.0.5')))
+        self.assertIn('IP:10.0.0.5', self._san())
 
 
 if __name__ == '__main__':

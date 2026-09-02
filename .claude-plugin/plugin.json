@@ -1,7 +1,7 @@
 {
   "name": "aapanel-mcp",
   "description": "Connects Claude Code to an aaPanel server and adds workflow skills for the multi-step jobs the tools do not describe on their own.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "Azril Aiman",
     "url": "https://github.com/azrilaiman2003"

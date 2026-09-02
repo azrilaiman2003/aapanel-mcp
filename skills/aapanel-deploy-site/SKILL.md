@@ -14,6 +14,15 @@ Two things about this panel break deployments quietly, with no error to read:
 
 Neither failure raises anything. The site returns 200 and is wrong.
 
+## Which server
+
+Every tool arrives prefixed with the MCP server's name: `mcp__aapanel__site_list` when
+the server was added as `aapanel`, `mcp__aapanel-panel-example-com__site_list` for a
+panel named after its domain. When more than one aaPanel server is connected, confirm
+with the user which panel this site goes on before the first write call, then use only
+that server's tools until the job is finished. Never split one deployment across two
+panels.
+
 ## Before the first write call
 
 - `site_list` — confirm the domain is not already bound to another site.

@@ -148,6 +148,13 @@
           <span class="mcp-sub" id="mcp-endpoint-label"></span>
         </h3>
         <div class="mcp-body">
+          <p class="mcp-hint" id="mcp-host-note" style="margin:0 0 10px"></p>
+          <div class="mcp-row">
+            <span class="mcp-label">Server name</span>
+            <div class="mcp-grow"><input type="text" id="mcp-client-name" maxlength="64" placeholder="aapanel"></div>
+            <button class="btn btn-default btn-sm" id="mcp-client-name-save">Save</button>
+          </div>
+          <p class="mcp-hint" style="margin:4px 0 12px">How Claude Code refers to this panel: tools appear as <code>mcp__&lt;name&gt;__site_list</code>. Give each panel its own name so several can be connected at once. Leave it empty for the default.</p>
           <div class="mcp-row">
             <span class="mcp-label">Access token</span>
             <div class="mcp-grow"><input type="text" id="mcp-token" readonly value="••••••••"></div>
@@ -399,6 +406,10 @@
             renderMeter(data.tiers, data.tool_counts);
             $('#mcp-version').text('v' + data.version + ' · ' + data.tool_counts.total + ' tools');
             $('#mcp-endpoint-label').text(data.endpoint);
+            $('#mcp-host-note').text(
+                data.panel_domain ? 'Using the panel domain ' + data.panel_domain + '.' :
+                data.public_ip ? 'Using the public address ' + data.public_ip + '. Bind a domain to the panel under Settings and the endpoint URL will match its certificate.' :
+                '');
         });
     }
 
@@ -482,8 +493,13 @@
         return api('get_client_config').done(function (data) {
             state.client = data;
             $('#mcp-token').val(state.tokenVisible ? data.token : mask(data.token));
+            $('#mcp-client-name').val(data.is_default ? '' : data.name)
+                .attr('placeholder', data.default_name);
             var wrap = $('#mcp-snippets').empty();
             snippet(wrap, 'Claude Code, over HTTP', data.claude_code);
+            if (data.trust_cert) {
+                snippet(wrap, 'Trust the self-signed certificate first (Claude Code)', data.trust_cert);
+            }
             snippet(wrap, 'Any client that reads a JSON config', data.json);
             snippet(wrap, 'Claude Code, over SSH — no open port needed', data.claude_code_stdio);
             snippet(wrap, 'SSH tunnel, for the localhost-only mode', data.ssh_tunnel);
@@ -511,6 +527,17 @@
         $('#mcp-token').val(state.tokenVisible ? state.client.token : mask(state.client.token));
     });
     root.on('click', '#mcp-copy-token', function () { copy(state.client.token, 'Token'); });
+
+    function saveClientName() {
+        api('set_client_name', { name: $('#mcp-client-name').val().trim() }).done(function (result) {
+            notify(result);
+            if (result.status) { loadSnippets(); loadStatus(); }
+        });
+    }
+    root.on('click', '#mcp-client-name-save', saveClientName);
+    root.on('keyup', '#mcp-client-name', function (event) {
+        if (event.which === 13) { saveClientName(); }
+    });
 
     root.on('click', '#mcp-start, #mcp-stop, #mcp-restart', function () {
         var action = this.id.replace('mcp-', '');
@@ -566,7 +593,7 @@
 
     var MODE_HELP = {
         localhost: 'The endpoint is bound to 127.0.0.1 and nothing outside this machine can reach it. Connect through an SSH tunnel — the command is on the Overview tab. Nothing to open in the firewall.',
-        bound: 'The endpoint listens on a network port. Open that port in the firewall, and use a certificate: without one the access token crosses the network in clear text.',
+        bound: 'The endpoint listens on a network port. Open that port in the firewall, and use a certificate: without one the access token crosses the network in clear text. If the panel has a domain and its own certificate, "The panel\'s own certificate" is the one clients verify without extra steps.',
         proxy: 'The endpoint stays on 127.0.0.1 and an aaPanel site forwards to it, so it can use a real certificate from the panel. Create the site below, then issue a certificate for it under Website → SSL.'
     };
 

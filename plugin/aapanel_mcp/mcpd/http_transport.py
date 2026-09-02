@@ -13,6 +13,7 @@ body size, rate limit. Only then is the JSON even parsed.
 import base64
 import errno
 import hmac
+import ipaddress
 import json
 import os
 import socketserver
@@ -69,31 +70,90 @@ class RateLimiter:
             return count <= self.per_minute
 
 
-def ensure_self_signed(cert_path, key_path, common_name='aapanel-mcp'):
-    """Generate a long-lived self-signed pair with openssl if it isn't there yet.
+def san_entries(hosts):
+    """subjectAltName entries for the names a client might dial, loopback included.
 
-    Python cannot mint a certificate without a third-party library, and openssl is on
-    every machine that runs aaPanel.
+    Node checks the SAN and nothing else, so every name and address that could appear
+    in a URL has to be listed, each with the right kind: `IP:` for addresses, `DNS:`
+    for names.
     """
-    if os.path.exists(cert_path) and os.path.exists(key_path):
-        return True
-    os.makedirs(os.path.dirname(cert_path), mode=0o700, exist_ok=True)
-    command = [
-        'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
-        '-keyout', key_path, '-out', cert_path,
-        '-subj', '/CN=%s' % common_name,
-    ]
+    entries = []
+    for host in ['localhost', '127.0.0.1'] + list(hosts or ()):
+        host = str(host or '').strip().strip('[]')
+        if not host:
+            continue
+        try:
+            ipaddress.ip_address(host)
+            entry = 'IP:%s' % host
+        except ValueError:
+            entry = 'DNS:%s' % host
+        if entry not in entries:
+            entries.append(entry)
+    return entries
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding='utf-8') as fp:
+            return fp.read().strip()
+    except OSError:
+        return ''
+
+
+def _openssl(command):
     try:
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=120)
+        return True
     except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_self_signed(cert_path, key_path, hosts=(), log=None):
+    """A long-lived self-signed pair whose SAN names `hosts`, reissued when they change.
+
+    Python cannot mint a certificate without a third-party library, and openssl is on
+    every machine that runs aaPanel. A sidecar next to the certificate records the
+    names it was issued for; a pair issued for other names (or before names were
+    recorded at all) is replaced, because a certificate for the wrong name is refused
+    by every client just as surely as no certificate.
+    """
+    san = ','.join(san_entries(hosts))
+    base = os.path.splitext(cert_path)[0]
+    sidecar = base + '.hosts'
+    if os.path.exists(cert_path) and os.path.exists(key_path) and _read_text(sidecar) == san:
+        return True
+
+    names = [str(host).strip() for host in (hosts or ()) if str(host or '').strip()]
+    common_name = (names[0] if names else 'aapanel-mcp')[:64]
+    os.makedirs(os.path.dirname(cert_path), mode=0o700, exist_ok=True)
+    command = ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes',
+               '-days', '3650', '-keyout', key_path, '-out', cert_path]
+    issued = _openssl(command + ['-subj', '/CN=%s' % common_name,
+                                 '-addext', 'subjectAltName=%s' % san])
+    if not issued:
+        # -addext arrived in OpenSSL 1.1.1. Older releases (CentOS 7 ships 1.0.2) take
+        # the same extension from a config file, so the SAN is never dropped.
+        config_path = base + '.cnf'
+        try:
+            with open(config_path, 'w', encoding='utf-8') as fp:
+                fp.write('[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ext\n'
+                         '[dn]\nCN = %s\n[ext]\nsubjectAltName = %s\n' % (common_name, san))
+        except OSError:
+            return False
+        issued = _openssl(command + ['-config', config_path])
+    if not issued:
         return False
     os.chmod(key_path, 0o600)
     os.chmod(cert_path, 0o644)
+    with open(sidecar, 'w', encoding='utf-8') as fp:
+        fp.write(san + '\n')
+    if log:
+        log('tls', 'issued a self-signed certificate for %s' % san)
     return True
 
 
-def build_ssl_context(config):
+def build_ssl_context(config, log=None):
     """None when TLS is off, otherwise a configured context."""
     tls = config['bind']['tls']
     mode = tls.get('mode', 'off')
@@ -106,9 +166,14 @@ def build_ssl_context(config):
     elif mode == 'custom':
         cert, key = tls.get('cert', ''), tls.get('key', '')
     else:
-        cert = os.path.join(cfg.data_dir(), 'self_signed.pem')
-        key = os.path.join(cfg.data_dir(), 'self_signed.key')
-        if not ensure_self_signed(cert, key):
+        from .panel_client import panel_hosts
+        cert, key, _ = cfg.self_signed_paths()
+        hosts = panel_hosts()
+        # An admin who bound a specific interface address dials that, so it goes in too.
+        bind_host = str(config['bind'].get('host') or '').strip()
+        if bind_host in ('0.0.0.0', '::', '127.0.0.1', 'localhost', '::1', '[::1]'):
+            bind_host = ''
+        if not ensure_self_signed(cert, key, [hosts['domain'], hosts['ip'], bind_host], log=log):
             raise RuntimeError('could not generate a self-signed certificate (is openssl installed?)')
 
     if not (cert and key and os.path.exists(cert) and os.path.exists(key)):
@@ -463,7 +528,7 @@ class HttpApp:
         # flickering open and shut and the admin sees an intermittent "connection
         # refused" with nothing obviously wrong.
         try:
-            context = build_ssl_context(config)
+            context = build_ssl_context(config, self.log)
         except (RuntimeError, ssl.SSLError, OSError) as exc:
             self.log('error', 'not starting: %s' % exc)
             raise
